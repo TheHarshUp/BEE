@@ -1,13 +1,41 @@
+
 from pathlib import Path
 import subprocess
 
 
 class FileSystem:
+    TIMEOUT = 120
+
+    IGNORED_DIRS = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".DS_Store",
+        "dist",
+        "build",
+        ".env",
+    }
+
     def __init__(self):
-        self.cwd = Path.cwd()
+        self.cwd = Path.cwd().resolve()
+
+    def _resolve_path(self, path: str) -> Path:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("A valid relative path is required.")
+
+        target = (self.cwd / path).resolve()
+
+        try:
+            target.relative_to(self.cwd)
+        except ValueError:
+            raise PermissionError(
+                "Access outside the project directory is blocked."
+            )
+
+        return target
 
     def read_file(self, path: str) -> str:
-        file_path = self.cwd / path
+        file_path = self._resolve_path(path)
 
         if not file_path.exists():
             raise FileNotFoundError(path)
@@ -18,106 +46,99 @@ class FileSystem:
         return file_path.read_text(encoding="utf-8")
 
     def write_file(self, path: str, content: str):
-        file_path = self.cwd / path
+        if not isinstance(content, str):
+            raise TypeError("File content must be a string.")
 
-        file_path.write_text(
-            content,
-            encoding="utf-8",
-        )
+        file_path = self._resolve_path(path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+
     def edit_file(self, path: str, old_text: str, new_text: str):
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError("Old text must be a non-empty string.")
+
+        if not isinstance(new_text, str):
+            raise TypeError("New text must be a string.")
+
         content = self.read_file(path)
+        count = content.count(old_text)
 
-        if old_text not in content:
+        if count == 0:
+            raise ValueError("Text to replace was not found.")
+
+        if count > 1:
             raise ValueError(
-                f"Text to replace was not found. "
-                f"Current file content:\n{content}"
+                f"Ambiguous edit: found {count} occurrences. "
+                "Provide more surrounding context."
             )
 
-        if new_text.count(old_text) > 1:
-            raise ValueError(
-                "Edit rejected because the new text duplicates existing content."
-            )
-
-        updated_content = content.replace(
-            old_text,
-            new_text,
-            1,
-        )
-
+        updated_content = content.replace(old_text, new_text, 1)
         self.write_file(path, updated_content)
+
     def run_command(self, command: str) -> str:
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=self.cwd,
-            capture_output=True,
-            text=True,
-        )
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("A valid command is required.")
 
-        output = result.stdout
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                cwd=self.cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.TIMEOUT,
+            )
 
-        if result.stderr:
-            output += result.stderr
+            output = result.stdout
 
-        if result.returncode != 0:
+            if result.stderr:
+                output += "\n" + result.stderr
+
             output += f"\nCommand exited with code {result.returncode}"
+            return output.strip()
 
-        return output.strip()
+        except subprocess.TimeoutExpired:
+            return f"Command timed out after {self.TIMEOUT} seconds."
 
     def exists(self, path: str):
-        return (self.cwd / path).exists()
+        return self._resolve_path(path).exists()
 
     def is_dir(self, path: str):
-        return (self.cwd / path).is_dir()
+        return self._resolve_path(path).is_dir()
 
     def list_dir(self):
         return sorted(
             self.cwd.iterdir(),
-            key=lambda x: (x.is_file(), x.name.lower()),
+            key=lambda item: (item.is_file(), item.name.lower()),
         )
-    def list_project(self):
-        ignored = {
-            ".git",
-            ".venv",
-            "__pycache__",
-            ".DS_Store",
-            "dist",
-            "build",
-            ".env",
-        }
 
+    def _should_ignore(self, path: Path) -> bool:
+        relative = path.relative_to(self.cwd)
+
+        return (
+            any(part in self.IGNORED_DIRS for part in relative.parts)
+            or any(
+                part.endswith(".egg-info")
+                for part in relative.parts
+            )
+        )
+
+    def list_project(self):
         files = []
 
         for path in self.cwd.rglob("*"):
-            if not path.is_file():
+            if not path.is_file() or self._should_ignore(path):
                 continue
 
-            if any(part in ignored for part in path.parts):
-                continue
+            files.append(str(path.relative_to(self.cwd)))
 
-            if any(
-                part.endswith(".egg-info")
-                for part in path.parts
-            ):
-                continue
+        return "\n".join(sorted(files))
 
-            files.append(
-                str(path.relative_to(self.cwd))
-            )
-
-        return "\n".join(
-            sorted(files)
-        )
     def search_project(self, query: str):
-        ignored = {
-            ".git",
-            ".venv",
-            "__pycache__",
-            ".DS_Store",
-            "dist",
-            "build",
-            ".env",
-        }
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Search query cannot be empty.")
 
         terms = [
             term.lower()
@@ -125,19 +146,10 @@ class FileSystem:
             if term.strip()
         ]
 
-        matches = {}
+        matches = []
 
         for path in self.cwd.rglob("*"):
-            if not path.is_file():
-                continue
-
-            if any(part in ignored for part in path.parts):
-                continue
-
-            if any(
-                part.endswith(".egg-info")
-                for part in path.parts
-            ):
+            if not path.is_file() or self._should_ignore(path):
                 continue
 
             try:
@@ -147,101 +159,51 @@ class FileSystem:
             except (UnicodeDecodeError, OSError):
                 continue
 
-            relative_path = str(
-                path.relative_to(self.cwd)
-            )
+            matched_lines = []
 
-            for line_number, line in enumerate(
-                lines,
-                start=1,
-            ):
-                line_lower = line.lower()
-
+            for number, line in enumerate(lines, start=1):
                 score = sum(
-                    term in line_lower
+                    term in line.lower()
                     for term in terms
                 )
 
-                if score > 0:
-                    if relative_path not in matches:
-                        matches[relative_path] = {
-                            "lines": lines,
-                            "matches": [],
-                            "score": 0,
-                        }
+                if score:
+                    matched_lines.append((number, score))
 
-                    matches[relative_path]["matches"].append(
-                        line_number
-                    )
+            if matched_lines:
+                total_score = sum(
+                    score for _, score in matched_lines
+                )
 
-                    matches[relative_path]["score"] += score
+                matches.append(
+                    (total_score, path, lines, matched_lines)
+                )
 
         if not matches:
             return "No matches found."
 
-        ranked_files = sorted(
-            matches.items(),
-            key=lambda item: (
-                -item[1]["score"],
-                item[0].lower(),
-            ),
+        matches.sort(
+            key=lambda item: (-item[0], str(item[1]).lower())
         )
 
         results = []
 
-        for relative_path, data in ranked_files:
-            lines = data["lines"]
-            matched_lines = data["matches"]
+        for _, path, lines, matched_lines in matches[:20]:
+            output = [str(path.relative_to(self.cwd))]
 
-            groups = []
-            current_group = []
+            shown_lines = set()
 
-            for line_number in matched_lines:
-                if not current_group:
-                    current_group = [line_number]
-                    continue
+            for number, _ in matched_lines:
+                start = max(1, number - 2)
+                end = min(len(lines), number + 2)
 
-                if line_number <= current_group[-1] + 5:
-                    current_group.append(line_number)
-                else:
-                    groups.append(current_group)
-                    current_group = [line_number]
+                for line_number in range(start, end + 1):
+                    if line_number not in shown_lines:
+                        output.append(
+                            f"  {line_number}: {lines[line_number - 1]}"
+                        )
+                        shown_lines.add(line_number)
 
-            if current_group:
-                groups.append(current_group)
-
-            file_output = [
-                relative_path
-            ]
-
-            for group in groups:
-                start = max(
-                    1,
-                    group[0] - 2,
-                )
-
-                end = min(
-                    len(lines),
-                    group[-1] + 2,
-                )
-
-                for line_number in range(
-                    start,
-                    end + 1,
-                ):
-                    file_output.append(
-                        f"  {line_number}: "
-                        f"{lines[line_number - 1]}"
-                    )
-
-                file_output.append("")
-
-            results.append(
-                "\n".join(file_output).rstrip()
-            )
-
-            if len(results) >= 20:
-                break
+            results.append("\n".join(output))
 
         return "\n\n".join(results)
-        
